@@ -1,100 +1,73 @@
-import numpy as np
-import pandas as pd
-from scipy import stats
-from sklearn.ensemble import IsolationForest
+import json
+import os
+import requests
 
 
-def pct_change(prev: float, curr: float) -> float | None:
-    if prev == 0:
+def _call_gemini(prompt: str) -> str | None:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    if not key:
         return None
-    return float(((curr - prev) / abs(prev)) * 100.0)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    resp = requests.post(url, json=payload, timeout=25)
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError):
+        return None
 
 
-def period_comparison(df: pd.DataFrame, date_col: str, metric: str, freq: str = "ME") -> dict:
-    d = df.copy()
-    d[date_col] = pd.to_datetime(d[date_col], errors="coerce")
-    d = d.dropna(subset=[date_col, metric])
-    grouped = d.groupby(d[date_col].dt.to_period(freq))[metric].sum().sort_index()
-    if len(grouped) < 2:
-        return {"periods": [], "previous": None, "current": None, "pct_change": None}
-    prev_val = float(grouped.iloc[-2])
-    curr_val = float(grouped.iloc[-1])
-    return {
-        "period_previous": str(grouped.index[-2]),
-        "period_current": str(grouped.index[-1]),
-        "previous": prev_val,
-        "current": curr_val,
-        "pct_change": pct_change(prev_val, curr_val),
-        "series": [{"period": str(k), "value": float(v)} for k, v in grouped.items()],
-    }
-
-
-def segment_contribution(
-    df: pd.DataFrame,
-    date_col: str,
-    metric: str,
-    dimension: str,
-    freq: str = "ME",
-    top_n: int = 5,
-) -> list[dict]:
-    d = df.copy()
-    d[date_col] = pd.to_datetime(d[date_col], errors="coerce")
-    d = d.dropna(subset=[date_col, metric, dimension])
-    d["_period"] = d[date_col].dt.to_period(freq)
-    periods = sorted(d["_period"].unique())
-    if len(periods) < 2:
-        return []
-    p_prev, p_curr = periods[-2], periods[-1]
-
-    piv = (
-        d[d["_period"].isin([p_prev, p_curr])]
-        .pivot_table(index=dimension, columns="_period", values=metric, aggfunc="sum", fill_value=0.0)
+def _call_groq(prompt: str) -> str | None:
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+    if not key:
+        return None
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        },
+        timeout=25,
     )
-    prev_col = piv.get(p_prev, pd.Series(0.0, index=piv.index))
-    curr_col = piv.get(p_curr, pd.Series(0.0, index=piv.index))
-    delta = curr_col - prev_col
-    total_delta = float(delta.sum())
-
-    rows = []
-    for seg in delta.abs().sort_values(ascending=False).head(top_n).index:
-        pv = float(prev_col.loc[seg])
-        cv = float(curr_col.loc[seg])
-        dv = float(delta.loc[seg])
-        rows.append({
-            "segment": str(seg),
-            "previous": pv,
-            "current": cv,
-            "delta": dv,
-            "share_of_total_change_pct": None if total_delta == 0 else float((dv / total_delta) * 100.0),
-        })
-    return rows
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError):
+        return None
 
 
-def detect_anomalies(df: pd.DataFrame, metric: str, contamination: float = 0.05) -> dict:
-    s = pd.to_numeric(df[metric], errors="coerce").dropna()
-    if len(s) < 20:
-        return {"count": 0, "indices": []}
-    q1, q3 = np.percentile(s, [25, 75])
-    iqr = q3 - q1
-    iqr_mask = (s < (q1 - 1.5 * iqr)) | (s > (q3 + 1.5 * iqr))
+def generate_summary(question: str, evidence: dict) -> dict:
+    prompt = (
+        "Summarize these deterministic analytics results into concise JSON with keys "
+        "executive_summary, hypotheses, limitations, and recommendations. "
+        "Do not invent numbers.\n"
+        f"Question: {question}\n"
+        f"Evidence: {json.dumps(evidence)}"
+    )
+    text = _call_gemini(prompt) or _call_groq(prompt)
+    if text:
+        return {"mode": "llm", "raw_summary": text}
 
-    model = IsolationForest(contamination=contamination, random_state=42)
-    preds = model.fit_predict(s.to_numpy().reshape(-1, 1))
-    iso_mask = preds == -1
-
-    flagged = s.index[iqr_mask & iso_mask].tolist()
-    return {"count": len(flagged), "indices": flagged[:50]}
-
-
-def compare_two_groups(df: pd.DataFrame, group_col: str, metric: str) -> dict:
-    d = df[[group_col, metric]].dropna()
-    groups = [g[metric].to_numpy() for _, g in d.groupby(group_col)]
-    if len(groups) != 2 or min(len(g) for g in groups) < 2:
-        return {"valid": False}
-    stat, p_val = stats.mannwhitneyu(groups[0], groups[1], alternative="two-sided")
+    comp = evidence.get("period_comparison", {})
+    segs = evidence.get("segments", [])
+    top_seg = segs[0]["segment"] if segs else "none"
+    pct = comp.get("pct_change")
+    pct_str = f"{pct:.2f}%" if isinstance(pct, (int, float)) else "N/A"
     return {
-        "valid": True,
-        "test": "mannwhitneyu",
-        "statistic": float(stat),
-        "p_value": float(p_val),
+        "mode": "deterministic_fallback",
+        "executive_summary": (
+            f"Metric changed by {pct_str} from {comp.get('period_previous')} "
+            f"to {comp.get('period_current')}. Largest segment contributor: {top_seg}."
+        ),
+        "hypotheses": ["Check segment-level promotions, pricing, or data gaps."],
+        "limitations": ["Correlation does not prove causation; LLM unavailable."],
+        "recommendations": ["Validate top contributing segment before taking action."],
     }
